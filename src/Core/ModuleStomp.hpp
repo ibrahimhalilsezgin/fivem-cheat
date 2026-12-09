@@ -202,7 +202,7 @@ namespace Stomp {
     // --------------------------------------------------------
 
     inline void* CreateTrampoline(void* targetFunc) {
-        if (!g_cave.valid) return nullptr;
+        if (!g_cave.valid || !targetFunc) return nullptr;
 
         // x64 trampoline: 14 bytes
         // FF 25 00 00 00 00   jmp [rip+0]
@@ -215,9 +215,27 @@ namespace Stomp {
 
         void* cave = (void*)g_cave.writePtr;
 
+        // Cave hala d3d11.dll'in executable image'inde mi?
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (!VirtualQuery(cave, &mbi, sizeof(mbi))) return nullptr;
+        if (mbi.State != MEM_COMMIT || mbi.Type != MEM_IMAGE) return nullptr;
+        if (mbi.AllocationBase != (PVOID)g_cave.hModule) return nullptr;
+        if (!(mbi.Protect & PAGE_EXECUTE_READ) &&
+            !(mbi.Protect & PAGE_EXECUTE_READWRITE)) return nullptr;
+
+        // Yazmadan hemen önce padding hâlâ boş mu?
+        uint8_t* probe = (uint8_t*)cave;
+        for (size_t i = 0; i < trampolineSize; i++) {
+            if (probe[i] != 0xCC && probe[i] != 0x90 && probe[i] != 0x00) {
+                return nullptr;
+            }
+        }
+
         // Geçici yazma izni
         DWORD oldProtect = 0;
-        VirtualProtect(cave, trampolineSize, PAGE_READWRITE, &oldProtect);
+        if (!VirtualProtect(cave, trampolineSize, PAGE_READWRITE, &oldProtect)) {
+            return nullptr;
+        }
 
         uint8_t* code = (uint8_t*)cave;
 
@@ -229,8 +247,9 @@ namespace Stomp {
         code[4] = 0x00;
         code[5] = 0x00;
 
-        // Absolute target address
-        *(uintptr_t*)(code + 6) = (uintptr_t)targetFunc;
+        // Absolute target address (unaligned write -> memcpy)
+        uintptr_t target = (uintptr_t)targetFunc;
+        memcpy(code + 6, &target, sizeof(target));
 
         // Tekrar çalıştırılabilir yap
         VirtualProtect(cave, trampolineSize, PAGE_EXECUTE_READ, &oldProtect);

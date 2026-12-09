@@ -132,12 +132,19 @@ namespace Stealth {
         buf[len - 1] = '\0';
     }
 
-    // Erase PE header from memory (makes dump analysis harder)
+    // Erase only the DOS stub message. NT/section headers must stay intact:
+    // ntdll needs them for SEH unwinding and module unload.
     inline void ErasePEHeader(HMODULE hModule) {
+        if (!hModule) return;
+        auto* base = reinterpret_cast<uint8_t*>(hModule);
+        auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+        if (dos->e_lfanew < 0x80 || dos->e_lfanew > 0x1000) return;
+
         DWORD oldProtect = 0;
-        VirtualProtect(hModule, 4096, PAGE_READWRITE, &oldProtect);
-        SecureZeroMemory(hModule, 4096);
-        VirtualProtect(hModule, 4096, oldProtect, &oldProtect);
+        if (!VirtualProtect(base + 0x40, 0x40, PAGE_READWRITE, &oldProtect)) return;
+        SecureZeroMemory(base + 0x40, 0x40);
+        VirtualProtect(base + 0x40, 0x40, oldProtect, &oldProtect);
     }
 
     // Spoof thread start address (mislead thread enumeration)

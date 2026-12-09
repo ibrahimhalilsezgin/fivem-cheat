@@ -4,12 +4,30 @@
 #include "../Core/Crypto.hpp"
 #include "../Core/ScreenGuard.hpp"
 #include "../Render/D3DRenderer.hpp"
+#include <cstdio>
+#include <cstdarg>
 
 namespace UI {
+    static void OvlLog(const char* fmt, ...) {
+        char path[MAX_PATH] = {};
+        GetTempPathA(MAX_PATH, path);
+        strcat_s(path, "svchost_overlay.log");
+        FILE* f = nullptr;
+        if (fopen_s(&f, path, "a") != 0 || !f) return;
+        SYSTEMTIME st = {};
+        GetSystemTime(&st);
+        fprintf(f, "[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
+        va_list ap;
+        va_start(ap, fmt);
+        vfprintf(f, fmt, ap);
+        va_end(ap);
+        fprintf(f, "\n");
+        fclose(f);
+    }
     HWND Ovl::hO = NULL;
     int Ovl::sW = 1920;
     int Ovl::sH = 1080;
-    bool Ovl::bUseInternal = true; // Default: D3D internal rendering
+    bool Ovl::bUseInternal = false; // GDI overlay (D3D internal pipeline eksik)
 
     // --------------------------------------------------------
     //  INTERNAL RENDERING PATH (D3D11 VMT Hook)
@@ -22,13 +40,11 @@ namespace UI {
         // Screenshot korumasını başlat
         ScreenGuard::Initialize();
 
-        if (bUseInternal) {
-            // D3D11 internal rendering
-            // SwapChain hook'u Hooks.cpp'de module stomping ile kurulur
-            // Burada sadece draw callback'i kaydet
+        if (bUseInternal && Render::g_vtable) {
             Render::g_drawCb = &Render::OnFrame;
             return;
         }
+        bUseInternal = false;
 
         // --------------------------------------------------------
         //  FALLBACK: External overlay (sadece D3D bulunamazsa)
@@ -50,6 +66,8 @@ namespace UI {
             0, 0, sW, sH, NULL, NULL, NULL, NULL
         );
 
+        OvlLog("Init: internal=%d hO=%llX %dx%d",
+               bUseInternal ? 1 : 0, (unsigned long long)hO, sW, sH);
         Stealth::g_api.Init();
         if (Stealth::g_api.pSetLayered) {
             Stealth::g_api.pSetLayered(hO, RGB(0, 0, 0), 0, LWA_COLORKEY);
@@ -84,6 +102,14 @@ namespace UI {
     }
 
     void Ovl::Paint() {
+        static DWORD lastLog = 0;
+        if (GetTickCount() - lastLog > 3000) {
+            OvlLog("Paint: internal=%d hO=%llX canDraw=%d vis=%d %dx%d",
+                   bUseInternal ? 1 : 0, (unsigned long long)hO,
+                   ScreenGuard::CanDraw() ? 1 : 0,
+                   Feat::Vis::bOn ? 1 : 0, sW, sH);
+            lastLog = GetTickCount();
+        }
         if (bUseInternal) return; // D3D Present hook handle eder
 
         // Screenshot sırasında çizme

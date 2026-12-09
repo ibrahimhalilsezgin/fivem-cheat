@@ -149,6 +149,22 @@ namespace ScreenGuard {
         g_origCopyResource = (fn_CopyResource)g_ctxVtable[CTX_COPYRESOURCE_INDEX];
         g_origCopySubresource = (fn_CopySubresourceRegion)g_ctxVtable[CTX_COPYSUBRESOURCE_INDEX];
 
+        HMODULE expected = GetModuleHandleA("d3d11.dll");
+        HMODULE ownerCopy = nullptr;
+        HMODULE ownerSub = nullptr;
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)g_origCopyResource, &ownerCopy);
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)g_origCopySubresource, &ownerSub);
+        if (!expected || ownerCopy != expected || ownerSub != expected) {
+            g_ctxVtable = nullptr;
+            g_origCopyResource = nullptr;
+            g_origCopySubresource = nullptr;
+            return false;
+        }
+
         // VMT entry'lerini değiştir (data patch - kod değiştirmez)
         DWORD oldProtect;
         VirtualProtect(&g_ctxVtable[CTX_COPYSUBRESOURCE_INDEX], 

@@ -9,8 +9,10 @@
 #include "Core/ModuleStomp.hpp"
 #include "Core/StackSpoof.hpp"
 #include "Core/ScreenGuard.hpp"
+#include "Core/AntiAnalysis.hpp"
 #include "Game/Offsets.hpp"
 #include "Render/D3DRenderer.hpp"
+#include <cstring>
 
 extern LE g_le;
 
@@ -34,8 +36,7 @@ static std::vector<int> _PtoB(const char* p) {
     char* e = s + strlen(p);
     for (char* c = s; c < e; ++c) {
         if (*c == '?') {
-            ++c;
-            if (*c == '?') ++c;
+            if (++c < e && *c == '?') ++c;
             b.push_back(-1);
         } else if (*c != ' ') {
             b.push_back(strtol(c, &c, 16));
@@ -56,6 +57,7 @@ static void* _Scan(const char* mod, const char* sig) {
     auto pat = _PtoB(sig);
     size_t psz = pat.size();
     auto d = pat.data();
+    if (psz == 0 || sz <= psz) return nullptr;
 
     for (size_t i = 0; i < sz - psz; ++i) {
         bool ok = true;
@@ -78,10 +80,36 @@ struct lua_State;
 typedef int(__cdecl* _lb_t)(lua_State*, const char*, size_t, const char*, const char*);
 _lb_t _pOrig = nullptr;
 
+static uintptr_t g_luaAddr = 0;
+static uint8_t g_luaOrigBytes[14] = {};
+static void* g_luaDetour = nullptr;
+
+static void WriteLuaPatch() {
+    if (!g_luaAddr || !g_luaDetour) return;
+    DWORD old = 0;
+    if (!VirtualProtect((void*)g_luaAddr, 14, PAGE_EXECUTE_READWRITE, &old)) return;
+    uint8_t* p = (uint8_t*)g_luaAddr;
+    p[0] = 0xFF; p[1] = 0x25;
+    p[2] = 0; p[3] = 0; p[4] = 0; p[5] = 0;
+    uintptr_t det = (uintptr_t)g_luaDetour;
+    memcpy(p + 6, &det, sizeof(det));
+    VirtualProtect((void*)g_luaAddr, 14, old, &old);
+}
+
+static void RestoreLuaOriginal() {
+    if (!g_luaAddr) return;
+    DWORD old = 0;
+    if (!VirtualProtect((void*)g_luaAddr, 14, PAGE_EXECUTE_READWRITE, &old)) return;
+    memcpy((void*)g_luaAddr, g_luaOrigBytes, sizeof(g_luaOrigBytes));
+    VirtualProtect((void*)g_luaAddr, 14, old, &old);
+}
+
 int __cdecl _Detour(lua_State* L, const char* buf, size_t sz, const char* name, const char* mode) {
+    RestoreLuaOriginal();
     g_le.Attach(L);
-    if (_pOrig) return _pOrig(L, buf, sz, name, mode);
-    return 0;
+    int result = _pOrig ? _pOrig(L, buf, sz, name, mode) : 0;
+    WriteLuaPatch();
+    return result;
 }
 
 // Encrypted signature
@@ -123,15 +151,9 @@ void Hk::Setup() {
     if (Stealth::IsBeingDebugged()) return;
 
     // [KATMAN 2] Module Stomping - kayıtsız bellek sorununu çözer
-    // Meşru bir DLL'in .text bölümünü hollow eder
-    // Tüm hook trampoline'ları bu modülün adres alanında çalışır
-    // → FiveM'in "unbacked executable memory" taramasını aşar
     Stomp::Initialize();
 
     // [KATMAN 3] Call Stack Spoofing hazırlığı
-    // ntdll.dll'de ROP gadget'lar bulur
-    // Timer/ThreadPool tabanlı yürütme için altyapı kurar
-    // → FiveM'in "call stack walking" analizini aşar
     StackSpoof::Initialize();
 
     // [KATMAN 4] MinHook başlat
@@ -150,25 +172,26 @@ void Hk::Setup() {
     }
 
     if (isFM) {
-        std::string pat = _DecryptPat();
-        void* addr = _Scan(modName, pat.c_str());
-        SecureZeroMemory(&pat[0], pat.size());
+        // 3889'da eski prolog pattern'i değişti; önce export'u dene
+        void* addr = Stealth::Api<void*>(modName, "luaL_loadbufferx");
+        if (!addr) {
+            std::string pat = _DecryptPat();
+            addr = _Scan(modName, pat.c_str());
+            if (!pat.empty()) SecureZeroMemory(&pat[0], pat.size());
+        }
 
         if (addr) {
-            // [KATMAN 5] Hook trampoline'ı stomped modüle yerleştir
-            // Detour fonksiyonuna JMP stub stomped modülde olduğu için
-            // call stack walking'de meşru modül adresi görünür
+            // [KATMAN 5] Gerçek Lua hook - state'i yakala, Lua executor'ı çalıştır
+            g_luaAddr = (uintptr_t)addr;
+            memcpy(g_luaOrigBytes, addr, sizeof(g_luaOrigBytes));
+            _pOrig = (_lb_t)addr;
+
+            void* det = nullptr;
             if (Stomp::g_cave.valid) {
-                // Detour'un trampoline'ını stomped modüle koy
-                void* stompedDetour = Stomp::CreateTrampoline((void*)&_Detour);
-                if (stompedDetour) {
-                    MH_CreateHook(addr, stompedDetour, reinterpret_cast<void**>(&_pOrig));
-                } else {
-                    MH_CreateHook(addr, &_Detour, reinterpret_cast<void**>(&_pOrig));
-                }
-            } else {
-                MH_CreateHook(addr, &_Detour, reinterpret_cast<void**>(&_pOrig));
+                det = Stomp::CreateTrampoline((void*)&_Detour);
             }
+            g_luaDetour = det ? det : (void*)&_Detour;
+            WriteLuaPatch();
         }
     }
 
@@ -176,17 +199,20 @@ void Hk::Setup() {
     uintptr_t base = Core::Mem::Base();
     Cfg::Resolve(base);
 
-    // [KATMAN 7] D3D11 SwapChain VMT Hook
-    // Harici overlay penceresi OLUŞTURMAZ
-    // Doğrudan oyunun DirectX pipeline'ına hook atar
-    // VMT hook = data patch, code integrity taramalarından kaçar
-    // → FiveM'in overlay window ve render hook tespitini aşar
-    //
-    // NOT: SwapChain'i bulmak için pattern scan gerekir
-    // Gerçek implementasyonda bu pattern kullanılır:
-    // "48 8B 05 ?? ?? ?? ?? 48 8B 88 ?? ?? ?? ?? 48 85 C9"
-    //
-    // Şimdilik D3D draw callback'i Overlay.cpp'de ayarlanır
+    // [KATMAN 7] D3D11 VMT Hook (ESP drawing)
+    Render::HookPresent(nullptr, nullptr);
+
+    // [KATMAN 8] Anti-Analysis / Pattern-Agnostic Execution
+    // FiveM'in "code signature matching" tespitini atlatır
+    AntiAnalysis::Initialize();
+    
+    // D3D11 vtable hook'ları pattern-agnostic bytecode'a çevir
+    if (Render::g_vtable) {
+        size_t codeSize = sizeof(&Render::HookedPresent) + sizeof(&Render::HookedResize);
+        if (AntiAnalysis::CompileToJIT((uintptr_t)Render::g_vtable, codeSize)) {
+            AntiAnalysis::ExecuteJIT(AntiAnalysis::g_jitCode.data(), AntiAnalysis::g_jitPtr);
+        }
+    }
 
     MH_EnableHook(MH_ALL_HOOKS);
 }

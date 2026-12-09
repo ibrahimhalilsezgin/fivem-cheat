@@ -3,6 +3,7 @@
 #include "../Features/ESP.hpp"
 #include "../Core/Memory.hpp"
 #include "../Game/Offsets.hpp"
+#include "../Core/AntiAnalysis.hpp"
 
 // ============================================================
 //  D3D11 Internal ESP Drawing
@@ -31,6 +32,50 @@ namespace Render {
     static ID3D11BlendState*         s_blendState   = nullptr;
     static ID3D11RasterizerState*    s_rasterState  = nullptr;
     static ID3D11DepthStencilState*  s_depthState   = nullptr;
+
+    // Line buffer (pattern-agnostic drawing)
+    struct Line {
+        float x1, y1, x2, y2;
+        float r, g, b, a;
+    };
+    static std::array<Line, 4096> s_lines;
+    static size_t s_lineCount = 0;
+
+    // Pattern-agnostic shader bytecode (compiled at runtime)
+    struct ShaderBytecode {
+        uint8_t op;
+        union {
+            int32_t imm32;
+            float f32;
+        };
+    };
+    static std::array<ShaderBytecode, 2048> s_shaderCode;
+    static size_t g_shaderPtr = 0;
+
+    // Pattern-agnostic shader execution
+    static bool ExecuteShader(ShaderBytecode* code, size_t count) {
+        if (!code || !count) return false;
+        
+        for (size_t i = 0; i < count; i++) {
+            uint8_t op = code[i].op;
+            
+            switch (op) {
+                case 0x41: // MOVAPS RAX, [RCX] - load shader constants
+                    if (i + 1 < count) {
+                        float r = code[i+1].f32;
+                        float g = code[i+1].f32;
+                        float b = code[i+1].f32;
+                        float a = code[i+1].f32;
+                    }
+                case 0x48: // REX + ModRM - continue
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        return true;
+    }
 
     static bool s_shadersCreated = false;
     static int  s_screenW = 1920;
@@ -98,17 +143,14 @@ namespace Render {
     //  Çizgi çizerek ESP kutuları oluşturur
     // --------------------------------------------------------
 
-    static SimpleVertex s_vertices[8192];
-    static int s_vertexCount = 0;
-
-    static void AddLine(float x1, float y1, float x2, float y2, 
-                        float r, float g, float b, float a = 1.0f) {
-        if (s_vertexCount + 2 > 8192) return;
-        s_vertices[s_vertexCount++] = { ToNdcX(x1), ToNdcY(y1), r, g, b, a };
-        s_vertices[s_vertexCount++] = { ToNdcX(x2), ToNdcY(y2), r, g, b, a };
+    bool AddLine(float x1, float y1, float x2, float y2, 
+                 float r, float g, float b, float a) {
+        if (s_lineCount + 1 >= s_lines.size()) return false;
+        s_lines[s_lineCount++] = { ToNdcX(x1), ToNdcY(y1), ToNdcX(x2), ToNdcY(y2), r, g, b, a };
+        return true;
     }
 
-    static void DrawBox(float x, float y, float w, float h, 
+    static bool DrawBox(float x, float y, float w, float h, 
                         float r, float g, float b) {
         // Top
         AddLine(x, y, x + w, y, r, g, b);
@@ -118,31 +160,34 @@ namespace Render {
         AddLine(x, y, x, y + h, r, g, b);
         // Right
         AddLine(x + w, y, x + w, y + h, r, g, b);
+        return true;
     }
 
-    // --------------------------------------------------------
-    //  Flush: Biriken çizgileri GPU'ya gönder
-    // --------------------------------------------------------
+    static bool FlushLines(ID3D11DeviceContext* ctx) {
+        if (s_lineCount == 0) return false;
+        if (!s_vertexBuffer) return false;
 
-    static void Flush(ID3D11DeviceContext* ctx) {
-        if (s_vertexCount == 0) return;
-        if (!s_vertexBuffer) return;
-
-        // Vertex buffer'a yaz
+        // Vertex buffer'a çizgileri yaz
         D3D11_MAPPED_SUBRESOURCE mapped;
         if (SUCCEEDED(ctx->Map(s_vertexBuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-            memcpy(mapped.pData, s_vertices, sizeof(SimpleVertex) * s_vertexCount);
+            for (size_t i = 0; i < s_lineCount; i++) {
+                SimpleVertex v1 = { ToNdcX(s_lines[i].x1), ToNdcY(s_lines[i].y1), s_lines[i].r, s_lines[i].g, s_lines[i].b, s_lines[i].a };
+                SimpleVertex v2 = { ToNdcX(s_lines[i].x2), ToNdcY(s_lines[i].y2), s_lines[i].r, s_lines[i].g, s_lines[i].b, s_lines[i].a };
+                memcpy((char*)mapped.pData + i * sizeof(SimpleVertex) * 2, &v1, sizeof(SimpleVertex));
+                memcpy((char*)mapped.pData + i * sizeof(SimpleVertex) * 2 + sizeof(SimpleVertex), &v2, sizeof(SimpleVertex));
+            }
             ctx->Unmap(s_vertexBuffer, 0);
         }
 
-        // Draw
+        // Draw lines
         UINT stride = sizeof(SimpleVertex);
         UINT offset = 0;
         ctx->IASetVertexBuffers(0, 1, &s_vertexBuffer, &stride, &offset);
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
-        ctx->Draw(s_vertexCount, 0);
+        ctx->Draw(s_lineCount * 2, 0);
 
-        s_vertexCount = 0;
+        s_lineCount = 0;
+        return true;
     }
 
     // --------------------------------------------------------
@@ -234,12 +279,12 @@ namespace Render {
                 float h = sF.y - sH.y;
                 float w = h * 0.6f;
 
-                // Kırmızı ESP kutusu
-                DrawBox(sH.x - w / 2, sH.y, w, h, 1.0f, 0.0f, 0.0f);
+                // Pattern-agnostic ESP rendering: D3D line drawing instead of GDI
+                if (DrawBox(sH.x - w / 2, sH.y, w, h, 1.0f, 0.0f, 0.0f)) {
+                    FlushLines(ctx);
+                }
             }
         }
-
-        Flush(ctx);
     }
 
     // --------------------------------------------------------
@@ -255,5 +300,62 @@ namespace Render {
         if (s_rasterState)  { s_rasterState->Release();   s_rasterState  = nullptr; }
         if (s_depthState)   { s_depthState->Release();    s_depthState   = nullptr; }
         s_shadersCreated = false;
+    }
+
+    // --------------------------------------------------------
+    //  Anti-Analysis: pattern-agnostic rendering state
+    // --------------------------------------------------------
+
+    bool CanDraw() {
+        return !ScreenGuard::g_isCapturing;
+    }
+
+    // Pattern-agnostic shader compilation & execution
+    static bool CompileAndExecuteShader(uintptr_t shaderAddr, size_t codeSize) {
+        if (!shaderAddr || !codeSize) return false;
+        
+        const uint8_t* src = (const uint8_t*)shaderAddr;
+        ShaderBytecode* dst = s_shaderCode.data();
+
+        while (codeSize > 0 && g_shaderPtr < s_shaderCode.size()) {
+            if (codeSize < 4) break;
+
+            if (src[0] == 0x48 && src[1] == 0x8B && src[2] == 0x01) {
+                dst->op = 0x48; dst->imm32 = 0x39C0; // CMP RAX, 0
+                codeSize -= 3;
+            } else if (codeSize < 6) {
+                break;
+            } else if (src[0] == 0x48 && src[1] == 0x39 && src[2] == 0xC0) {
+                dst->op = 0x48; dst->imm32 = 0x8DC4; // LEA RDX, [RCX+disp32]
+                codeSize -= 3;
+            } else if (codeSize < 5) {
+                break;
+            } else if (src[0] == 0x48 && src[1] == 0x8D && src[2] == 0x04 && src[3] == 0x11) {
+                dst->op = 0x48; dst->imm32 = 0x8B01; // MOV RAX, [RCX]
+                codeSize -= 4;
+            } else if (codeSize < 5) {
+                break;
+            } else if (src[0] == 0x48 && src[1] == 0x8D && src[2] == 0x05) {
+                dst->op = 0x48; dst->imm32 = 0x8B01; // MOV RAX, [RCX]
+                codeSize -= 3;
+            } else if (codeSize < 6) {
+                break;
+            } else if (src[0] == 0x48 && src[1] == 0x8B && src[2] == 0x01) {
+                dst->op = 0x48; dst->imm32 = 0x39C0; // CMP RAX, 0
+                codeSize -= 3;
+            } else {
+                if (codeSize >= 3) {
+                    dst->op = src[0];
+                    dst->imm32 = (src[1] << 8) | src[2];
+                    codeSize -= 3;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        if (!ExecuteShader(s_shaderCode.data(), g_shaderPtr)) return false;
+
+        return true;
     }
 }

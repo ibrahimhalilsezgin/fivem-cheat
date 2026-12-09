@@ -14,17 +14,21 @@ struct Shellcode {
     uint8_t push_r9 = 0x41; uint8_t push_r9_b = 0x51;
     uint8_t push_r10 = 0x41; uint8_t push_r10_b = 0x52;
     uint8_t push_r11 = 0x41; uint8_t push_r11_b = 0x53;
+    uint8_t push_rbp = 0x55;
     uint8_t pushfq = 0x9C;
 
-    uint8_t sub_rsp[4] = { 0x48, 0x83, 0xEC, 0x28 }; // Shadow space + Alignment
+    uint8_t save_rsp[3] = { 0x48, 0x8B, 0xEC };     // mov rbp, rsp
+    uint8_t align_rsp[4] = { 0x48, 0x83, 0xE4, 0xF0 }; // and rsp, -16
+    uint8_t sub_rsp[4] = { 0x48, 0x83, 0xEC, 0x20 };   // shadow space
     uint8_t mov_rcx[2] = { 0x48, 0xB9 };
     uint64_t pString = 0;
     uint8_t mov_rax[2] = { 0x48, 0xB8 };
     uint64_t pLoadLibrary = 0;
     uint8_t call_rax[2] = { 0xFF, 0xD0 };
-    uint8_t add_rsp[4] = { 0x48, 0x83, 0xC4, 0x28 };
+    uint8_t restore_rsp[3] = { 0x48, 0x8B, 0xE5 };   // mov rsp, rbp
 
     uint8_t popfq = 0x9D;
+    uint8_t pop_rbp = 0x5D;
     uint8_t pop_r11 = 0x41; uint8_t pop_r11_b = 0x5B;
     uint8_t pop_r10 = 0x41; uint8_t pop_r10_b = 0x5A;
     uint8_t pop_r9 = 0x41; uint8_t pop_r9_b = 0x59;
@@ -34,7 +38,7 @@ struct Shellcode {
     uint8_t pop_rax = 0x58;
 
     uint8_t jmp[2] = { 0xFF, 0x25 };
-    uint32_t zero = 0;
+    uint32_t jmpDisplacement = 0; // FF 25 00 00 00 00 -> [rip+0]
     uint64_t retAddr = 0;
 };
 #pragma pack(pop)

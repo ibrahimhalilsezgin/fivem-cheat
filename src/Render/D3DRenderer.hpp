@@ -41,6 +41,8 @@ namespace Render {
 
     void OnFrame(ID3D11Device* device, ID3D11DeviceContext* ctx, IDXGISwapChain* sc);
     void CleanupRenderStates();
+    bool CanDraw();
+    bool AddLine(float x1, float y1, float x2, float y2, float r, float g, float b, float a = 1.0f);
 
     // --------------------------------------------------------
     //  Present Hook (Detour)
@@ -93,8 +95,10 @@ namespace Render {
     //  Dummy SwapChain ile vtable adresi bulma
     // --------------------------------------------------------
 
-    inline bool GetSwapChainVtable(uintptr_t* vtableOut) {
-        // Random class name (string tespitinden kaçın)
+    inline bool GetSwapChainVtablePtr(uintptr_t** vtableOut) {
+        if (!vtableOut) return false;
+        *vtableOut = nullptr;
+
         char clsName[8];
         DWORD seed = GetTickCount();
         for (int i = 0; i < 7; i++) {
@@ -133,14 +137,16 @@ namespace Render {
             &sd, &dsc, &dd, &fl, &dc
         );
 
-        if (FAILED(hr)) {
+        if (FAILED(hr) || !dsc) {
+            if (dsc) dsc->Release();
+            if (dd) dd->Release();
+            if (dc) dc->Release();
             DestroyWindow(hWnd);
             UnregisterClassA(clsName, wc.hInstance);
             return false;
         }
 
-        uintptr_t* pVtable = *(uintptr_t**)dsc;
-        memcpy(vtableOut, pVtable, 32 * sizeof(uintptr_t));
+        *vtableOut = *(uintptr_t**)dsc;
 
         dsc->Release();
         dd->Release();
@@ -148,6 +154,13 @@ namespace Render {
         DestroyWindow(hWnd);
         UnregisterClassA(clsName, wc.hInstance);
 
+        return true;
+    }
+
+    inline bool GetSwapChainVtable(uintptr_t* vtableOut) {
+        uintptr_t* vt = nullptr;
+        if (!GetSwapChainVtablePtr(&vt)) return false;
+        memcpy(vtableOut, vt, 32 * sizeof(uintptr_t));
         return true;
     }
 
@@ -171,9 +184,14 @@ namespace Render {
     // --------------------------------------------------------
 
     inline bool HookPresent(IDXGISwapChain* realSwapChain, DrawCallback drawFunc) {
+        if (g_vtable) return true;
         g_drawCb = drawFunc;
 
-        g_vtable = *(uintptr_t**)realSwapChain;
+        if (realSwapChain) {
+            g_vtable = *(uintptr_t**)realSwapChain;
+        } else if (!GetSwapChainVtablePtr(&g_vtable)) {
+            return false;
+        }
 
         g_origPresent = (fn_Present)g_vtable[PRESENT_INDEX];
         g_origResize  = (fn_ResizeBuffers)g_vtable[RESIZE_INDEX];
