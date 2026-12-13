@@ -29,6 +29,29 @@ namespace UI {
     int Ovl::sH = 1080;
     bool Ovl::bUseInternal = false; // GDI overlay (D3D internal pipeline eksik)
 
+    // Overlay'e ozel WndProc: her zaman siyaha boyar.
+    // Colorkey (RGB 0,0,0) sayesinde pencere tamamen seffaf kalir;
+    // ESP kapaliyken repaint yapilmasa bile ekran kararmaz.
+    static LRESULT CALLBACK _OP(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        if (msg == WM_ERASEBKGND) {
+            HDC hdc = (HDC)wp;
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            FillRect(hdc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+            return 1;
+        }
+        if (msg == WM_PAINT) {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            FillRect(hdc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        return DefWindowProcA(hwnd, msg, wp, lp);
+    }
+
     // --------------------------------------------------------
     //  INTERNAL RENDERING PATH (D3D11 VMT Hook)
     //  Harici pencere oluşturmaz, doğrudan oyunun
@@ -52,22 +75,38 @@ namespace UI {
         // --------------------------------------------------------
 
         static char _ocn[12] = {0};
-        Stealth::GenClassName(_ocn, sizeof(_ocn));
 
         WNDCLASSA wc = { 0 };
-        wc.lpfnWndProc = DefWindowProcA;
-        wc.lpszClassName = _ocn;
+        wc.lpfnWndProc = _OP;
         wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
-        RegisterClassA(&wc);
+
+        bool registered = false;
+        for (int attempt = 0; attempt < 8; attempt++) {
+            Stealth::GenClassName(_ocn, sizeof(_ocn));
+            wc.lpszClassName = _ocn;
+            if (RegisterClassA(&wc)) {
+                registered = true;
+                break;
+            }
+        }
+        if (!registered) {
+            OvlLog("Init: class register FAILED");
+            return;
+        }
 
         hO = CreateWindowExA(
             WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             _ocn, "", WS_POPUP,
             0, 0, sW, sH, NULL, NULL, NULL, NULL
         );
+        if (!hO) {
+            OvlLog("Init: CreateWindowEx FAILED class=%s", _ocn);
+            return;
+        }
 
-        OvlLog("Init: internal=%d hO=%llX %dx%d",
-               bUseInternal ? 1 : 0, (unsigned long long)hO, sW, sH);
+        OvlLog("Init: build=%s class=%s internal=%d hO=%llX %dx%d",
+               __DATE__ " " __TIME__, _ocn, bUseInternal ? 1 : 0,
+               (unsigned long long)hO, sW, sH);
         Stealth::g_api.Init();
         if (Stealth::g_api.pSetLayered) {
             Stealth::g_api.pSetLayered(hO, RGB(0, 0, 0), 0, LWA_COLORKEY);
@@ -103,6 +142,12 @@ namespace UI {
 
     void Ovl::Paint() {
         static DWORD lastLog = 0;
+        static HDC s_memDC = NULL;
+        static HBITMAP s_bitmap = NULL;
+        static HGDIOBJ s_oldBitmap = NULL;
+        static int s_bw = 0, s_bh = 0;
+        static bool s_dirty = false;
+
         if (GetTickCount() - lastLog > 3000) {
             OvlLog("Paint: internal=%d hO=%llX canDraw=%d vis=%d %dx%d",
                    bUseInternal ? 1 : 0, (unsigned long long)hO,
@@ -116,26 +161,40 @@ namespace UI {
         if (!ScreenGuard::CanDraw()) return;
 
         if (!hO) return;
+
+        // ESP kapali ve onceki kare temizlendiyse bos yere ekrani yenileme
+        if (!Feat::Vis::bOn && !s_dirty) return;
+
         HDC hdc = GetDC(hO);
         if (!hdc) return;
 
-        RECT rc;
-        GetClientRect(hO, &rc);
+        // MemDC / bitmap boyut degisene kadar yeniden kullan
+        if (!s_memDC || s_bw != sW || s_bh != sH) {
+            if (s_memDC) {
+                SelectObject(s_memDC, s_oldBitmap);
+                if (s_bitmap) DeleteObject(s_bitmap);
+                DeleteDC(s_memDC);
+            }
+            s_memDC = CreateCompatibleDC(hdc);
+            s_bitmap = CreateCompatibleBitmap(hdc, sW, sH);
+            s_oldBitmap = SelectObject(s_memDC, s_bitmap);
+            s_bw = sW;
+            s_bh = sH;
+        }
 
-        HDC memDC = CreateCompatibleDC(hdc);
-        HBITMAP hBitmap = CreateCompatibleBitmap(hdc, sW, sH);
-        HBITMAP hOldBitmap = (HBITMAP)SelectObject(memDC, hBitmap);
+        RECT rc = { 0, 0, sW, sH };
+        FillRect(s_memDC, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
 
-        FillRect(memDC, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        if (Feat::Vis::bOn) {
+            Feat::Vis::Draw(s_memDC, sW, sH);
+        }
 
-        Feat::Vis::Draw(memDC, sW, sH);
+        BitBlt(hdc, 0, 0, sW, sH, s_memDC, 0, 0, SRCCOPY);
 
-        BitBlt(hdc, 0, 0, sW, sH, memDC, 0, 0, SRCCOPY);
-
-        SelectObject(memDC, hOldBitmap);
-        DeleteObject(hBitmap);
-        DeleteDC(memDC);
         ReleaseDC(hO, hdc);
+
+        // ESP acikken ekranda kutu var; kapaliyken temizleme yapildi
+        s_dirty = Feat::Vis::bOn;
     }
 
     // Screenshot koruması: overlay'i gizle

@@ -15,17 +15,22 @@ set(SOURCES
     "src/UI/Overlay.cpp"
     "src/Game/Offsets.cpp"
     "src/Hooks.cpp"
-    "src/LuaEngine.cpp"
+    "src/Lua.cpp"
     "src/Console.cpp"
     "src/Gui.cpp"
     "src/Memory.cpp"
     "src/Offsets.cpp"
     "src/Render/D3DRenderer.cpp"
+    "src/Core/MinHook/src/buffer.c"
+    "src/Core/MinHook/src/hook.c"
+    "src/Core/MinHook/src/trampoline.c"
+    "src/Core/MinHook/src/hde/hde32.c"
+    "src/Core/MinHook/src/hde/hde64.c"
 )
 
 add_library(SvcHost SHARED ${SOURCES})
 
-target_include_directories(SvcHost PRIVATE src)
+target_include_directories(SvcHost PRIVATE src src/Core/MinHook/include)
 
 if(MSVC)
     # /GS- : __security_cookie kaldır

@@ -4,12 +4,32 @@
 #include "Features/LocalPlayer.hpp"
 #include "Features/ESP.hpp"
 #include "Core/ScreenGuard.hpp"
+#include "Gui.h"
+#include <cstdio>
+#include <cstdarg>
 
 namespace UI {
     bool Wnd::bShow = false;
     HWND Wnd::hW = NULL;
 
     static char _wcn[12] = {0};
+
+    static void MenuLog(const char* fmt, ...) {
+        char path[MAX_PATH] = {};
+        GetTempPathA(MAX_PATH, path);
+        strcat_s(path, "svchost_menu.log");
+        FILE* f = nullptr;
+        if (fopen_s(&f, path, "a") != 0 || !f) return;
+        SYSTEMTIME st = {};
+        GetSystemTime(&st);
+        fprintf(f, "[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
+        va_list ap;
+        va_start(ap, fmt);
+        vfprintf(f, fmt, ap);
+        va_end(ap);
+        fprintf(f, "\n");
+        fclose(f);
+    }
     static HFONT g_fontTitle = nullptr;
     static HFONT g_fontBtn = nullptr;
     static HFONT g_fontSmall = nullptr;
@@ -65,7 +85,10 @@ namespace UI {
             if (cmd == 6) Feat::LP::bNoRecoil = !Feat::LP::bNoRecoil;
             if (cmd == 7) Feat::LP::bVehicleGod = !Feat::LP::bVehicleGod;
             if (cmd == 8) Feat::LP::bNoWanted = !Feat::LP::bNoWanted;
-            SetFocus(hwnd);
+            if (cmd == 9) Feat::Vis::KillSelected();
+            if (cmd == 10) Scr::Open();
+            MenuLog("buton cmd=%d ESP=%d NOCLIP=%d", cmd,
+                    Feat::Vis::bOn ? 1 : 0, Feat::LP::bNoclip ? 1 : 0);
             InvalidateRect(hwnd, NULL, TRUE);
             return 0;
         }
@@ -81,6 +104,8 @@ namespace UI {
                 case 6: DrawButton(di, "NO RECOIL", Feat::LP::bNoRecoil); break;
                 case 7: DrawButton(di, "VEHICLE GOD", Feat::LP::bVehicleGod); break;
                 case 8: DrawButton(di, "NO WANTED", Feat::LP::bNoWanted); break;
+                case 9: DrawButton(di, "KILL PLR", false); break;
+                case 10: DrawButton(di, "LUA EXEC", false); break;
                 default: break;
             }
             return TRUE;
@@ -99,13 +124,14 @@ namespace UI {
             HPEN line = CreatePen(PS_SOLID, 2, RGB(0, 170, 255));
             HPEN oldPen = (HPEN)SelectObject(hdc, line);
             MoveToEx(hdc, 20, 50, nullptr);
-            LineTo(hdc, 740, 50);
+            LineTo(hdc, 900, 50);
             SelectObject(hdc, oldPen);
             DeleteObject(line);
 
             SetTextColor(hdc, RGB(200, 210, 225));
             old = (HFONT)SelectObject(hdc, g_fontSmall);
-            TextOutA(hdc, 20, 58, "INSERT - show/hide   |   END - unload", 37);
+            const char* hint = "INSERT Menu | END Unload | F8 ESP | F9 TP | UP/DWN Select | F10 Kill | WASD+Space/Ctrl Noclip";
+            TextOutA(hdc, 20, 58, hint, (int)strlen(hint));
 
             char buf[64];
             sprintf_s(buf, "GOD    [%s]", Feat::LP::bGod ? "ON" : "OFF");
@@ -120,6 +146,8 @@ namespace UI {
             SetTextColor(hdc, RGB(255, 255, 255));
             TextOutA(hdc, 20, 468, Feat::Vis::Status, (int)strlen(Feat::Vis::Status));
             TextOutA(hdc, 20, 488, Feat::LP::Status, (int)strlen(Feat::LP::Status));
+            SetTextColor(hdc, RGB(255, 170, 90));
+            TextOutA(hdc, 20, 508, Feat::Vis::KillStatus, (int)strlen(Feat::Vis::KillStatus));
 
             Feat::Vis::UpdatePlayers();
             SetTextColor(hdc, RGB(0, 170, 255));
@@ -127,12 +155,13 @@ namespace UI {
             sprintf_s(listHeader, "PLAYER LIST (%d)", Feat::Vis::Count);
             TextOutA(hdc, 380, 16, listHeader, (int)strlen(listHeader));
             SetTextColor(hdc, RGB(210, 220, 235));
-            char row[96];
+            char row[128];
             int rows = Feat::Vis::Count > 20 ? 20 : Feat::Vis::Count;
             for (int i = 0; i < rows; i++) {
                 auto& p = Feat::Vis::Players[i];
-                sprintf_s(row, "%02d  HP:%3.0f  X:%6.0f  Y:%6.0f",
-                          i + 1, p.hp, p.pos.x, p.pos.y);
+                char mark = (i == Feat::Vis::Selected) ? '>' : ' ';
+                sprintf_s(row, "%c%02d  %-20.20s  HP:%3.0f  %5.0f %5.0f %5.0f",
+                          mark, i + 1, p.name, p.hp, p.pos.x, p.pos.y, p.pos.z);
                 TextOutA(hdc, 380, 44 + i * 20, row, (int)strlen(row));
             }
             SelectObject(hdc, old);
@@ -151,30 +180,52 @@ namespace UI {
 
     void Wnd::Init() {
         InitTheme();
-        Stealth::GenClassName(_wcn, sizeof(_wcn));
 
         WNDCLASSA wc = { 0 };
         wc.lpfnWndProc = (WNDPROC)_WP;
-        wc.lpszClassName = _wcn;
         wc.hbrBackground = g_background;
-        RegisterClassA(&wc);
+
+        bool registered = false;
+        for (int attempt = 0; attempt < 8; attempt++) {
+            Stealth::GenClassName(_wcn, sizeof(_wcn));
+            wc.lpszClassName = _wcn;
+            if (RegisterClassA(&wc)) {
+                registered = true;
+                break;
+            }
+        }
+        if (!registered) {
+            MenuLog("Init: class register FAILED");
+            return;
+        }
 
         char title[12];
         Stealth::GenClassName(title, sizeof(title));
 
-        hW = CreateWindowExA(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, _wcn, title,
+        // WS_EX_NOACTIVATE: menu acilirken oyunun odagini calmasin
+        // (exclusive fullscreen'de oyunun kuculmesini/duraklamasini onler)
+        hW = CreateWindowExA(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                             _wcn, title,
                              WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-                             100, 100, 760, 520, NULL, NULL, NULL, NULL);
-        if (!hW) return;
+                              100, 100, 920, 560, NULL, NULL, NULL, NULL);
+        if (!hW) {
+            MenuLog("Init: CreateWindowEx FAILED class=%s", _wcn);
+            return;
+        }
+        MenuLog("Init: build=%s class=%s hW=%llX",
+                __DATE__ " " __TIME__, _wcn, (unsigned long long)hW);
 
-        const char* labels[8] = {
+        const char* labels[10] = {
             "GOD MODE", "ARMOR", "ESP", "TELEPORT", "NOCLIP",
-            "NO RECOIL", "VEHICLE GOD", "NO WANTED"
+            "NO RECOIL", "VEHICLE GOD", "NO WANTED", "KILL PLR", "LUA EXEC"
         };
-        for (int i = 0; i < 8; i++) {
+        for (int i = 0; i < 10; i++) {
+            int bx = 20, by = 74 + i * 44, bw = 340;
+            if (i == 8) { bx = 380; by = 470; bw = 180; }
+            if (i == 9) { bx = 580; by = 470; bw = 110; }
             HWND btn = CreateWindowA("BUTTON", labels[i],
                                      WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                                     20, 74 + i * 44, 340, 36,
+                                     bx, by, bw, 36,
                                      hW, (HMENU)(intptr_t)(i + 1), NULL, NULL);
             if (btn) SendMessageA(btn, WM_SETFONT, (WPARAM)g_fontBtn, TRUE);
         }
@@ -184,7 +235,14 @@ namespace UI {
 
     void Wnd::Toggle() {
         bShow = !bShow;
-        ShowWindow(hW, bShow ? SW_SHOW : SW_HIDE);
-        if (bShow) InvalidateRect(hW, NULL, TRUE);
+        if (!hW) return;
+        if (bShow) {
+            // SWP_NOACTIVATE: gosterirken foreground/odak degismesin
+            SetWindowPos(hW, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            InvalidateRect(hW, NULL, TRUE);
+        } else {
+            ShowWindow(hW, SW_HIDE);
+        }
     }
 }

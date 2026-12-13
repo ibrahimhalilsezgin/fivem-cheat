@@ -1,4 +1,6 @@
 #include "Core/Common.hpp"
+#include <string>
+#include <cstdlib>
 #include "Core/Memory.hpp"
 #include "Core/Stealth.hpp"
 #include "Core/ModuleStomp.hpp"
@@ -10,13 +12,18 @@
 #include "UI/Menu.hpp"
 #include "UI/Overlay.hpp"
 #include "Hooks.h"
-#include "LuaEngine.h"
-
-// Global instances
-LE g_le;
+#include "Lua.h"
 
 // HMODULE'ü global tut (thread pool callback'ten erişim için)
 static HMODULE g_hModule = nullptr;
+static HANDLE g_instMutex = nullptr;
+
+static bool SafeFlag() {
+    const char* t = getenv("TEMP");
+    if (!t) return false;
+    std::string p = t; p += "\\svchost_safe";
+    return GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
 
 // ============================================================
 //  Ana iş parçacığı
@@ -25,6 +32,15 @@ static HMODULE g_hModule = nullptr;
 // ============================================================
 
 static void InternalLoop() {
+    // SAFE MODE: hicbir hook/UI/ESP/Lua baslatma. Sadece END'e kadar bekle.
+    // Amac: DLL varliginin veya server'in kendisinin cokup cokmedigini izole etmek.
+    if (SafeFlag()) {
+        volatile int spin = 0;
+        while (!((GetAsyncKeyState(VK_END) & 0x8000))) { spin++; Sleep(50); }
+        FreeLibraryAndExitThread(g_hModule, 0);
+        return;
+    }
+
     Stealth::g_api.Init();
 
     // Wait for game load
@@ -37,14 +53,39 @@ static void InternalLoop() {
     // Tüm hook ve anti-detection katmanlarını başlat
     Hk::Setup();
 
-    // Lua engine
-    g_le.Start();
-
     // UI başlat (D3D internal rendering + screenshot korumalı)
     UI::Wnd::Init();
     UI::Ovl::Init();
 
+    bool espKey = false;
+    bool tpKey = false;
+    bool upKey = false;
+    bool downKey = false;
+    bool killKey = false;
     while (true) {
+        Lua::Init();
+
+        bool f8 = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+        if (f8 && !espKey) Feat::Vis::bOn = !Feat::Vis::bOn;
+        espKey = f8;
+
+        bool f9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+        if (f9 && !tpKey) Feat::LP::Teleport();
+        tpKey = f9;
+
+        bool up = (GetAsyncKeyState(VK_UP) & 0x8000) != 0;
+        if (up && !upKey && Feat::Vis::Selected > 0) Feat::Vis::Selected--;
+        upKey = up;
+
+        bool down = (GetAsyncKeyState(VK_DOWN) & 0x8000) != 0;
+        if (down && !downKey && Feat::Vis::Selected + 1 < Feat::Vis::Count)
+            Feat::Vis::Selected++;
+        downKey = down;
+
+        bool kill = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+        if (kill && !killKey) Feat::Vis::KillSelected();
+        killKey = kill;
+
         // Toggle menu
         SHORT ks = 0;
         if (Stealth::g_api.pGetAsyncKeyState) {
@@ -55,6 +96,12 @@ static void InternalLoop() {
         if (ks & 1) {
             UI::Wnd::Toggle();
         }
+
+        // ESC ile menüyü kapat (sadece menü açıkken)
+        static bool escKey = false;
+        bool esc = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+        if (esc && !escKey && UI::Wnd::bShow) UI::Wnd::Toggle();
+        escKey = esc;
 
         // Unload
         SHORT uk = 0;
@@ -83,7 +130,14 @@ static void InternalLoop() {
 
         // Feature tick
         Feat::LP::Tick();
-        
+
+        static DWORD lastList = 0;
+        if (GetTickCount() - lastList > 100) {
+            Feat::Vis::UpdatePlayers();
+            if (UI::Wnd::bShow && UI::Wnd::hW) InvalidateRect(UI::Wnd::hW, NULL, FALSE);
+            lastList = GetTickCount();
+        }
+
         // Overlay (sadece fallback modda - internal modda D3D handle eder)
         UI::Ovl::Sync();
         UI::Ovl::Paint();
@@ -98,7 +152,6 @@ static void InternalLoop() {
 
     // Cleanup
     Hk::Teardown();
-    g_le.Stop();
 
     if (UI::Wnd::hW) {
         if (Stealth::g_api.pDestroyWindow) {
@@ -113,6 +166,11 @@ static void InternalLoop() {
         } else {
             DestroyWindow(UI::Ovl::hO);
         }
+    }
+
+    if (g_instMutex) {
+        CloseHandle(g_instMutex);
+        g_instMutex = nullptr;
     }
 
     FreeLibraryAndExitThread(g_hModule, 0);
@@ -143,17 +201,29 @@ static void CALLBACK _WorkCallback(PTP_CALLBACK_INSTANCE Instance,
 DWORD WINAPI _EntryPoint(LPVOID lpParam) {
     g_hModule = (HMODULE)lpParam;
 
+    // [0] Tek örnek koruması: aynı anda iki kopya çalışırsa iki menü/overlay
+    //     oluşup birbirini ezer. Zaten çalışıyorsa sessizce çık.
+    g_instMutex = CreateMutexA(NULL, FALSE, "Local\\SvcHostRuntime");
+    if (g_instMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(g_instMutex);
+        g_instMutex = nullptr;
+        FreeLibraryAndExitThread(g_hModule, 0);
+        return 0;
+    }
+
     // [1] Thread identity spoofing
     Stealth::SpoofThread();
 
     // [2] Anti-debug gate
     if (Stealth::IsBeingDebugged()) {
+        if (g_instMutex) { CloseHandle(g_instMutex); g_instMutex = nullptr; }
         FreeLibraryAndExitThread(g_hModule, 0);
         return 0;
     }
 
     // [3] Timing anomaly check (VM/sandbox detection)
     if (Stealth::IsTimingAnomalous()) {
+        if (g_instMutex) { CloseHandle(g_instMutex); g_instMutex = nullptr; }
         FreeLibraryAndExitThread(g_hModule, 0);
         return 0;
     }

@@ -118,12 +118,18 @@ namespace Stealth {
         return elapsed > 0.05;
     }
 
-    // Generate pseudo-random window class name at runtime
+    // Generate pseudo-random window class name at runtime.
+    // Interlocked counter + QPC ensures two calls in the same tick differ,
+    // otherwise menu/overlay would register the same class name and the
+    // fullscreen overlay inherits the menu's wndproc/background brush.
     inline void GenClassName(char* buf, size_t len) {
-        DWORD tick = GetTickCount();
-        DWORD pid = GetCurrentProcessId();
-        DWORD seed = tick ^ (pid << 7);
-        
+        static volatile LONG counter = 0;
+        LARGE_INTEGER qpc = {};
+        QueryPerformanceCounter(&qpc);
+        DWORD seed = GetTickCount() ^ (DWORD)qpc.QuadPart ^
+                     ((DWORD)GetCurrentProcessId() << 7) ^
+                     ((DWORD)InterlockedIncrement(&counter) * 2654435761u);
+
         const char charset[] = "abcdefghijklmnopqrstuvwxyz";
         for (size_t i = 0; i < len - 1; i++) {
             seed = seed * 1103515245 + 12345;
